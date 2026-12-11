@@ -312,6 +312,8 @@ pub struct FileRows<'a> {
 
 pub enum FileEvent {
     Open(FileChange),
+    /// The open file's row was clicked again: close the file, as its back button does.
+    Close,
     Button(FileChange),
 }
 
@@ -402,7 +404,11 @@ impl App {
             }
             let resp = resp.tip(tip);
             if resp.clicked() && !button_hit {
-                *event = Some(FileEvent::Open(f.clone()));
+                // A plain mouse click on the open file closes it. Enter, a double-click and a click
+                // with a modifier still show it.
+                let again = rows.active == Some(f.path.as_str()) && resp.clicked_by(egui::PointerButton::Primary)
+                    && !resp.double_clicked() && ui.input(|i| i.modifiers.is_none());
+                *event = Some(if again { FileEvent::Close } else { FileEvent::Open(f.clone()) });
             }
             let f2 = f.clone();
             ctxmenu::attach(&resp, later, || menu(&f2));
@@ -921,6 +927,7 @@ impl App {
                     r.ui.conflict = None;
                     r.ui.diff = Some(DiffTarget { source: if is_staged { DiffSource::Staged } else { DiffSource::Unstaged }, untracked: f.status == '?', file: f.path, parent: None });
                 }
+                FileEvent::Close => r.ui.diff = None,
                 FileEvent::Button(f) => {
                     let action = if is_staged { Action::Unstage { paths: vec![f.path] } } else { Action::Stage { paths: vec![f.path] } };
                     later.push(Box::new(move |app| app.act_quiet(tab, action, true)));
@@ -1669,6 +1676,7 @@ impl App {
         self.view_switch(ui, later);
         let active = r.ui.diff.as_ref().filter(|d| matches!(d.source, DiffSource::Commit(_))).map(|d| d.file.clone());
         let mut open: Option<FileChange> = None;
+        let mut close_file = false;
         egui::ScrollArea::vertical().id_salt(("commit_files", tab, sha)).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             match (&files, failure) {
@@ -1692,8 +1700,10 @@ impl App {
                         let rev = if fc.status == 'D' { parent } else { Some(commit.sha.as_str()) };
                         self.file_menu(tab, v, &fc.path, false, true, rev, storage.get(&fc.path).map(String::as_str))
                     };
-                    if let Some(FileEvent::Open(fc)) = self.file_list(ui, ui.scope_id().with("commit_files"), FileRows { files: f, active: active.as_deref(), button: None, partially_staged: None }, &mut r.work.closed, &menu, None, later) {
-                        open = Some(fc);
+                    match self.file_list(ui, ui.scope_id().with("commit_files"), FileRows { files: f, active: active.as_deref(), button: None, partially_staged: None }, &mut r.work.closed, &menu, None, later) {
+                        Some(FileEvent::Open(fc)) => open = Some(fc),
+                        Some(FileEvent::Close) => close_file = true,
+                        _ => {}
                     }
                 }
             }
@@ -1707,6 +1717,9 @@ impl App {
                 untracked: false,
                 parent: if store.is_some() { None } else { parent.map(str::to_owned) },
             });
+        }
+        if close_file {
+            r.ui.diff = None;
         }
     }
 
@@ -1812,6 +1825,7 @@ impl App {
         let v = r.view.as_ref().expect("view");
         let active = r.ui.diff.as_ref().filter(|d| matches!(d.source, DiffSource::Range(..))).map(|d| d.file.clone());
         let mut open = None;
+        let mut close_file = false;
         egui::ScrollArea::vertical().id_salt(("range_files", tab)).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             match (&files, r.range_files.get(&key)) {
@@ -1826,14 +1840,19 @@ impl App {
                         let rev = if fc.status == 'D' { Some(from.to_owned()) } else if to == WORKDIR { None } else { Some(to.to_owned()) };
                         self.file_menu(tab, v, &fc.path, false, true, rev.as_deref(), None)
                     };
-                    if let Some(FileEvent::Open(fc)) = self.file_list(ui, ui.scope_id().with("range"), FileRows { files: f, active: active.as_deref(), button: None, partially_staged: None }, &mut r.work.closed, &menu, None, later) {
-                        open = Some(fc);
+                    match self.file_list(ui, ui.scope_id().with("range"), FileRows { files: f, active: active.as_deref(), button: None, partially_staged: None }, &mut r.work.closed, &menu, None, later) {
+                        Some(FileEvent::Open(fc)) => open = Some(fc),
+                        Some(FileEvent::Close) => close_file = true,
+                        _ => {}
                     }
                 }
             }
         });
         if let Some(fc) = open {
             r.ui.diff = Some(DiffTarget { source: DiffSource::Range(from.to_owned(), to.to_owned()), file: fc.path, untracked: false, parent: None });
+        }
+        if close_file {
+            r.ui.diff = None;
         }
         if close {
             r.ui.close_comparison();
@@ -2074,6 +2093,120 @@ mod tests {
         let after = render(&both[1..], vec![]);
         assert!(text(&after, "bbb").is_some());
         assert!(text(&after, "menu of bbb").is_none(), "the open menu must not pass to another folder");
+    }
+
+    #[test]
+    fn clicking_the_open_file_again_closes_it() {
+        use egui::{Event, Modifiers, PointerButton};
+        /// The working changes panel over two unstaged files and a staged one, drawn headlessly.
+        struct Panel {
+            ctx: egui::Context,
+            app: super::super::App,
+            repo: super::super::repo::RepoTab,
+        }
+        impl Panel {
+            fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 900.0));
+                let (app, repo) = (&self.app, &mut self.repo);
+                let mut output = self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    app.right_panel(ui, 1, repo, &mut Vec::new());
+                });
+                output.textures_delta.clear();
+                output
+            }
+
+            /// Long enough that the next click is not counted with the last one as a double-click.
+            fn wait(&mut self) {
+                for _ in 0..30 {
+                    self.draw(vec![]);
+                }
+            }
+
+            /// The accessibility node of a file's row, and the middle of its name.
+            fn row(&mut self, path: &str) -> (egui::accesskit::NodeId, egui::Pos2) {
+                let output = self.draw(vec![]);
+                let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == path => Some(text.visual_bounding_rect().center()),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("no row {path}"));
+                let (x, y) = (f64::from(pos.x), f64::from(pos.y));
+                let tree = output.platform_output.accesskit_update.expect("accessibility tree");
+                let (id, _) = tree.nodes.iter().find(|(_, node)| node.bounds().is_some_and(|b| {
+                    (b.y1 - b.y0 - 24.0).abs() < 0.5 && b.x0 <= x && x <= b.x1 && b.y0 <= y && y <= b.y1
+                })).unwrap_or_else(|| panic!("no node for the row {path}"));
+                (*id, pos)
+            }
+
+            fn click_with(&mut self, path: &str, modifiers: Modifiers) {
+                let pos = self.row(path).1;
+                self.draw(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos)]);
+                let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+                self.draw(vec![press(true)]);
+                self.draw(vec![press(false)]);
+                self.draw(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+            }
+
+            fn click(&mut self, path: &str) {
+                self.click_with(path, Modifiers::NONE);
+            }
+
+            fn open(&self) -> Option<(&str, bool)> {
+                self.repo.ui.diff.as_ref().map(|target| (target.file.as_str(), target.source == super::DiffSource::Staged))
+            }
+        }
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = super::super::App::new(&cc, super::super::StartOptions::default(), crate::settings::Store::in_memory());
+        app.settings.set("fileView", "path");
+        let change = |path: &str| super::FileChange { path: path.into(), original_path: None, status: 'M' };
+        let mut repo = super::super::repo::RepoTab::new("example");
+        repo.view = Some(gitcraft_core::session::RepoView {
+            path: "example".into(), name: "example".into(),
+            data: gitcraft_core::git::RepoData {
+                status: gitcraft_core::git::WorkStatus { unstaged: vec![change("a.txt"), change("b.txt")], staged: vec![change("x.txt")], conflicted: false },
+                ..Default::default()
+            },
+            graph: Default::default(), history_cursor: None, undo: Default::default(),
+        });
+        repo.ui.select(super::super::repo::Selection::Wip);
+        let mut panel = Panel { ctx, app, repo };
+        panel.draw(vec![]);
+
+        panel.click("a.txt");
+        assert_eq!(panel.open(), Some(("a.txt", false)));
+        panel.wait();
+        panel.click("a.txt");
+        assert_eq!(panel.open(), None, "a second click on the open file closes it");
+        panel.wait();
+        panel.click("a.txt");
+        assert_eq!(panel.open(), Some(("a.txt", false)), "and a third opens it again");
+        panel.wait();
+        panel.click("b.txt");
+        assert_eq!(panel.open(), Some(("b.txt", false)), "a click on another file still switches to it");
+        panel.wait();
+        panel.click("x.txt");
+        panel.wait();
+        panel.click("x.txt");
+        assert_eq!(panel.open(), None, "the staged list closes its file too");
+
+        // Only a plain mouse click closes: not Enter, a click with a modifier or a double-click.
+        panel.wait();
+        panel.click("a.txt");
+        let (node, _) = panel.row("a.txt");
+        panel.draw(vec![Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus, target_tree: egui::accesskit::TreeId::ROOT, target_node: node, data: None,
+        })]);
+        panel.draw(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert_eq!(panel.open(), Some(("a.txt", false)), "Enter only shows the file");
+        panel.wait();
+        panel.click_with("a.txt", Modifiers::CTRL);
+        assert_eq!(panel.open(), Some(("a.txt", false)), "a click with a modifier keeps it open");
+        panel.wait();
+        panel.click("b.txt");
+        panel.click("b.txt");
+        assert!(panel.open().is_some(), "the second click of a double-click does not close the file");
     }
 
     #[test]

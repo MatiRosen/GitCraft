@@ -6,6 +6,7 @@ This file records notable changes to GitCraft. It follows [Keep a Changelog](htt
 
 ### Added
 
+- Click the open file again in a list of changed files to close it, as **Esc** and the back arrow do, in the working changes, a commit's files and a comparison. **Enter**, a double-click and a click with a modifier key leave it open.
 - Right-click a folder in the working changes tree to ignore everything in it, like a `bin` or `obj` folder. ([#207](https://github.com/ThyMystifiedSky/GitCraft/pull/207))
 - GitCraft is available in French. Choose **Français** under **Preferences > UI Customization > Language**, or keep **System language** to use it when French is your system's preferred language. Commit message spell checking uses a French dictionary. ([#200](https://github.com/ThyMystifiedSky/GitCraft/pull/200))
 - GitCraft is available in Simplified Chinese (简体中文) and Traditional Chinese (繁體中文), with Traditional Chinese written as in Taiwan. **System language** picks Traditional Chinese for Taiwan, Hong Kong and Macau and Simplified Chinese elsewhere, unless the system names the script. ([#196](https://github.com/ThyMystifiedSky/GitCraft/pull/196))
